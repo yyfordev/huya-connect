@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 
 import static dev.huya.connect.sdk.Jce.*;
+import static dev.huya.connect.sdk.HuyaEvent.DecodeError.Stage;
 
 /** Stateless decoder shared by live reception and replay. No network or filesystem access. */
 public final class Protocol {
@@ -34,37 +35,66 @@ public final class Protocol {
         } catch (IOException e) { throw new ExceptionInInitializerError(e); }
     }
     private Protocol() { }
+    /**
+     * Decodes a single message without network access or catalog history. Protocol and field errors
+     * are returned as {@link HuyaEvent.DecodeError} entries. For recorded catalog matches use {@link Replay}.
+     * @param raw complete application message
+     * @return ordered events, empty for a nonbinary message
+     */
     public static List<HuyaEvent> decode(RawFrame raw) {
+        return decode(raw, null);
+    }
+    // Internal callers already own the exact bytes. Do not round-trip them through Base64.
+    static List<HuyaEvent> decode(RawFrame raw, byte[] payload) {
+        return decode(raw, payload, null);
+    }
+    static List<HuyaEvent> decode(RawFrame raw, byte[] payload, HuyaCatalogMatch.View catalog) {
         List<HuyaEvent> result = new ArrayList<>();
         try {
             if (!raw.frameType().equals("BinaryWebSocketFrame")) return List.of();
-            List<Field> fields = Jce.decode(raw.payload());
+            if (payload == null && raw.base64().length() > 4 * ((Jce.MAX_BYTES + 2) / 3))
+                return List.of(new HuyaEvent.DecodeError(raw, "JCE byte limit"));
+            List<Field> fields = Jce.decode(payload == null ? raw.payload() : payload);
             int opcode = Math.toIntExact(number(fields, 0, -1));
             if (opcode < 0) throw new IllegalArgumentException("Missing command type");
             result.add(new HuyaEvent.Command(raw, opcode, id(fields, 2), fields));
-            byte[] data = bytes(fields, 1);
+            Field bodyField = find(fields, 1);
+            if (bodyField != null && bodyField.type() != 13) throw new IllegalArgumentException("Expected bytes at tag 1");
             if (opcode == 7) {
-                List<Field> push = Jce.decode(data);
-                push(result, raw, number(push, 1, -1), text(push, 4, ""), id(push, 5), bytes(push, 2));
+                List<Field> push = Jce.decode(bytes(fields, 1));
+                long uri = -1;
+                try {
+                    uri = number(push, 1, -1);
+                    push(result, raw, 0, uri, text(push, 4, ""), id(push, 5), bytes(push, 2), catalog);
+                } catch (RuntimeException e) {
+                    result.add(new HuyaEvent.DecodeError(raw, e.getMessage(), 0, uri < 0 ? null : uri, Stage.ITEM));
+                }
             } else if (opcode == 22) {
-                List<Field> push = Jce.decode(data);
+                List<Field> push = Jce.decode(bytes(fields, 1));
                 String group = text(push, 0, "");
                 Field vector = find(push, 1);
                 if (vector == null || vector.type() != 9) throw new IllegalArgumentException("Missing V2 vector");
-                for (Field item : vector.fields()) {
+                List<Field> items = vector.fields();
+                for (int index = 0; index < items.size(); index++) {
+                    Field item = items.get(index);
+                    long uri = -1;
                     try {
                         if (item.type() != 10) throw new IllegalArgumentException("Invalid V2 item");
                         List<Field> body = item.fields();
-                        push(result, raw, number(body, 0, -1), group, id(body, 2), bytes(body, 1));
-                    } catch (RuntimeException e) { result.add(new HuyaEvent.DecodeError(raw, e.getMessage())); }
+                        uri = number(body, 0, -1);
+                        push(result, raw, index, uri, group, id(body, 2), bytes(body, 1), catalog);
+                    } catch (RuntimeException e) {
+                        result.add(new HuyaEvent.DecodeError(raw, e.getMessage(), index, uri < 0 ? null : uri, Stage.ITEM));
+                    }
                 }
             } else if (opcode == 4) {
-                snapshot(result, raw, data);
+                snapshot(result, raw, bytes(fields, 1));
             }
         } catch (RuntimeException e) { result.add(new HuyaEvent.DecodeError(raw, e.getMessage())); }
         return List.copyOf(result);
     }
-    private static void push(List<HuyaEvent> result, RawFrame raw, long uri, String group, String id, byte[] payload) {
+    private static void push(List<HuyaEvent> result, RawFrame raw, int index, long uri, String group,
+                             String id, byte[] payload, HuyaCatalogMatch.View catalog) {
         if (uri < 0) throw new IllegalArgumentException("Missing push URI");
         String name = uri == 3102 ? "SubscribeCountNotice" : SCHEMA.path("uris").path(Long.toString(uri)).asText(null);
         List<Field> jce = List.of(); Map<String, Object> named = Map.of(); String error = null;
@@ -76,27 +106,62 @@ public final class Protocol {
             error = uri == 3102 ? "Invalid URI 3102 subscription-count JSON payload" : e.getMessage();
         }
         var message = new HuyaEvent.Message(raw, uri, group, id, name,
-                Base64.getEncoder().encodeToString(payload), jce, named, error);
+                Base64.getEncoder().encodeToString(payload), jce, named, error, index, Recording.sha256(payload));
         result.add(message);
-        if (error != null) { result.add(new HuyaEvent.DecodeError(raw, error)); return; }
+        if (error != null) { result.add(new HuyaEvent.DecodeError(raw, error, index, uri, Stage.PAYLOAD)); return; }
         if (uri > Integer.MAX_VALUE) return;
         try {
+            if (uri == 6501 || uri == 1020001) {
+                long seen = 0;
+                for (Field field : jce) {
+                    if (field.tag() > (uri == 6501 ? 42 : 17)) continue;
+                    long bit = 1L << field.tag();
+                    if ((seen & bit) != 0) throw new IllegalArgumentException("Ambiguous business field " + field.tag());
+                    seen |= bit;
+                }
+            }
             switch ((int) uri) {
                 case 1400 -> {
                     Field user = find(jce, 0);
                     List<Field> u = user != null && user.type() == 10 ? user.fields() : List.of();
                     result.add(new HuyaEvent.Danmu(message, id(u, 0), text(u, 2, null), text(jce, 3, null)));
                 }
-                case 6501 -> result.add(new HuyaEvent.Gift(message, id(jce, 3), id(jce, 4), text(jce, 6, null),
-                        optionalNumber(jce, 0), text(jce, 20, null), optionalNumber(jce, 2), optionalNumber(jce, 8),
-                        optionalNumber(jce, 9), id(jce, 39), text(jce, 1, null), optionalNumber(jce, 27), optionalNumber(jce, 41)));
+                case 6501 -> result.add(gift(message, catalog));
                 case 6110 -> result.add(new HuyaEvent.Entry(message));
                 case 1020001 -> result.add(new HuyaEvent.Guardian(message));
+                case 2001231, 10079, 6245 -> {
+                    var fan = SuperFanNotices.project(message);
+                    if (fan != null) result.add(fan);
+                }
                 case 8000, 8001 -> result.add(new HuyaEvent.Live(message, uri == 8000,
                         named.containsKey("lPresenterUid") ? named.get("lPresenterUid").toString() : null));
                 default -> { }
             }
-        } catch (RuntimeException e) { result.add(new HuyaEvent.DecodeError(raw, "Business projection: " + e.getMessage())); }
+        } catch (RuntimeException e) {
+            result.add(new HuyaEvent.DecodeError(raw, "Business projection: " + e.getMessage(), index, uri, Stage.BUSINESS));
+        }
+    }
+    private static HuyaEvent.Gift gift(HuyaEvent.Message message, HuyaCatalogMatch.View catalog) {
+        List<Field> f = message.jce();
+        Long giftId = optionalNumber(f, 0);
+        List<Field> users = vector(f, 31);
+        var extra = users == null ? null : users.stream().map(user -> {
+            if (user.type() > 3 && user.type() != 12) throw new IllegalArgumentException("Invalid additional UID");
+            return Long.toUnsignedString(user.number());
+        }).toList();
+        return new HuyaEvent.Gift(message, id(f, 3), id(f, 4), text(f, 6, null),
+                giftId, text(f, 20, null), optionalNumber(f, 2), optionalNumber(f, 8),
+                optionalNumber(f, 9), id(f, 39), text(f, 1, null), optionalNumber(f, 27), optionalNumber(f, 41),
+                id(f, 24), id(f, 25), text(f, 5, null), text(f, 15, null), text(f, 14, null),
+                text(f, 7, null), optionalNumber(f, 32), optionalNumber(f, 11), optionalNumber(f, 34),
+                optionalNumber(f, 22), optionalNumber(f, 18), extra, vector(f, 42),
+                catalog == null ? HuyaCatalogMatch.UNAVAILABLE : catalog.match(giftId, message.raw()));
+    }
+    private static List<Field> vector(List<Field> fields, int tag) {
+        Field field = find(fields, tag);
+        if (field == null) return null;
+        if (field.type() != 9) throw new IllegalArgumentException("Expected vector at tag " + tag);
+        return field.fields();
     }
     private static Map<String, Object> subscriptionCount(byte[] payload) throws IOException {
         if (payload.length > MAX_BYTES) throw new IllegalArgumentException("JSON byte limit");
@@ -108,7 +173,7 @@ public final class Protocol {
             throw new IllegalArgumentException("Invalid subscription-count fields");
         return Map.of("pid", pid.asText(), "subscribe_count", count.longValue());
     }
-    private static Long optionalNumber(List<Field> fields, int tag) {
+    static Long optionalNumber(List<Field> fields, int tag) {
         return find(fields, tag) == null ? null : number(fields, tag, 0);
     }
     private static Map<String, Object> project(List<Field> fields, String name) {
@@ -119,8 +184,10 @@ public final class Protocol {
             if (f != null) {
                 String key = spec.path("name").asText();
                 Object value = f.value();
-                if (spec.path("kind").asText().equals("Int64") && key.matches(".*(Uid|Pid|Sid|Tid|Id)$"))
+                if (spec.path("kind").asText().equals("Int64") && (key.endsWith("Uid") || key.endsWith("Pid")
+                        || key.endsWith("Sid") || key.endsWith("Tid") || key.endsWith("Id")))
                     value = id(fields, f.tag());
+                if ("lPayTotal".equals(key) && f.type() == 3) value = f.number();
                 if (value != null) result.put(key, value);
             }
         }

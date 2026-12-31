@@ -38,9 +38,15 @@ try {
             Write-WatchState 'recovering'
             try {
                 $after=Start-Collector $DataDirectory -ReuseRuntime -NoWatchdog
-                $recoveries++
-                $nextRecovery=[DateTimeOffset]::MinValue
-                Write-WatchEvent 'worker_restarted' @{pid=$after.pid;runId=$after.runId;healthy=$after.healthy}
+                if($after.userStopped){Write-WatchEvent 'user_stop' @{};Write-WatchState 'stopped';break}
+                if($after.identityConfirmed){
+                    $recoveries++
+                    $nextRecovery=[DateTimeOffset]::MinValue
+                    Write-WatchEvent 'worker_restarted' @{pid=$after.pid;runId=$after.runId;healthy=$after.healthy}
+                } else {
+                    $nextRecovery=[DateTimeOffset]::UtcNow.AddSeconds(60)
+                    Write-WatchEvent 'restart_cancelled' @{reasons=$after.reasons}
+                }
             } catch {
                 $nextRecovery=[DateTimeOffset]::UtcNow.AddSeconds(60)
                 Write-WatchEvent 'restart_failed' @{errorType=$_.Exception.GetType().Name;retryAfter=$nextRecovery.ToString('o')}

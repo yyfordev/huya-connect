@@ -97,6 +97,12 @@ class ClientTest {
             assertTrue(thirdConnection.await(5, TimeUnit.SECONDS));
             assertTrue(diagnosed.await(3, TimeUnit.SECONDS));
             assertEquals(List.of(0, 1, 0), endpoints);
+            var metrics = client.metrics();
+            assertEquals(2, metrics.disconnects());
+            assertEquals(2, metrics.reconnectAttempts());
+            assertTrue(metrics.totalDisconnectMillis() >= 30);
+            assertEquals(0, metrics.currentDisconnectMillis());
+            assertNotNull(metrics.lastHeartbeatReplyAt());
             assertEquals(2, diagnostics.size());
             for (int i = 0; i < 2; i++) {
                 var d = diagnostics.get(i);
@@ -110,14 +116,19 @@ class ClientTest {
         CountDownLatch diagnosed = new CountDownLatch(1);
         List<Throwable> errors = new CopyOnWriteArrayList<>();
         List<HuyaConnectionDiagnostic> diagnostics = new CopyOnWriteArrayList<>();
-        try (var server = new LocalWebSocket((peer, n) -> { ready(peer); });
+        // A peer that disconnects after ACK races a write failure against onClose(1006),
+        // which legitimately has no cause. A closed loopback listener forces connect failure.
+        try (var server = new LocalWebSocket((peer, n) -> { fail("No connection expected"); });
              var client = builder(server).listener(new HuyaListener() {
                  @Override public void onError(Throwable e) { errors.add(e); }
                  @Override public void onConnectionDiagnostic(HuyaConnectionDiagnostic d) {
                      diagnostics.add(d); diagnosed.countDown();
                  }
              }).build()) {
+            server.close();
             client.start(); assertTrue(diagnosed.await(4, TimeUnit.SECONDS));
+            assertEquals("WebSocket connection failed", diagnostics.get(0).trigger());
+            assertEquals(0, client.metrics().disconnects());
             assertTrue(errors.stream().anyMatch(e -> e.getCause() != null));
             assertTrue(diagnostics.get(0).causeTypes().size() >= 2);
         }
@@ -167,6 +178,8 @@ class ClientTest {
             @Override public void onError(Throwable e) { errors.incrementAndGet(); }
         }).build()) {
             client.start().get(3, TimeUnit.SECONDS); assertTrue(received.await(3, TimeUnit.SECONDS)); assertTrue(errors.get() > 0);
+            assertTrue(client.metrics().callbackFailures() >= 1);
+            assertTrue(client.metrics().checkpointBlocked());
         }
     }
     @Test void overflowIsTerminalAndReportedAfterQueuedCallbacksDrain() throws Exception {
@@ -186,6 +199,8 @@ class ClientTest {
             while (client.status().state() != HuyaStatus.State.FAILED && System.nanoTime() < deadline) Thread.yield();
             assertEquals(HuyaStatus.State.FAILED, client.status().state()); release.countDown();
             assertTrue(reported.await(3, TimeUnit.SECONDS)); assertEquals(1, server.connections.get());
+            assertEquals(1, client.metrics().callbackCountOverflows());
+            assertEquals(0, client.metrics().callbackByteOverflows());
         } finally { release.countDown(); }
     }
     @Test void storageFailureStopsWithoutNetworkRetry() throws Exception {
@@ -200,6 +215,7 @@ class ClientTest {
             ((Recording) field.get(client)).close(); allowPush.countDown();
             assertTrue(failed.await(3, TimeUnit.SECONDS)); assertTrue(client.status().detail().contains("Recording"));
             assertEquals(1, server.connections.get());
+            assertEquals(1, client.metrics().recordingFailures());
         } finally { allowPush.countDown(); }
     }
     @Test void closeCancelsPendingStartIsIdempotentAndDoesNotReconnect() throws Exception {

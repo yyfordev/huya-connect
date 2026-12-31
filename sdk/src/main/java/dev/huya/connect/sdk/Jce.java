@@ -9,22 +9,54 @@ import java.util.List;
 
 /** Lossless wire fields: lists preserve duplicate tags and duplicate map keys. */
 public final class Jce {
+    /** Maximum byte count per JCE decoding operation (16 MiB). */
     public static final int MAX_BYTES = 16 * 1024 * 1024;
+    /**
+     * One ordered wire field. Repeated tags are retained.
+     * @param tag field identifier
+     * @param type numeric wire type
+     * @param value decoded scalar, field list or list of map entries
+     * @param rawBase64 original string bytes when applicable
+     */
     public record Field(int tag, int type, Object value, String rawBase64) {
+        /** @return value as a string, including signed decimal text for a 64-bit integer */
         public String text() { return String.valueOf(value); }
+        /**
+         * @return value interpreted as a signed integer
+         * @throws NumberFormatException if the text is not a signed integer
+         */
         public long number() { return Long.parseLong(text()); }
+        /** @return nested fields for a vector or struct. Check the wire type before using this method. */
         @SuppressWarnings("unchecked")
         public List<Field> fields() { return (List<Field>) value; }
     }
+    /**
+     * One map entry. Duplicate keys retain their order.
+     * @param key key field
+     * @param value value field
+     */
     public record Entry(Field key, Field value) { }
     private Jce() { }
 
+    /**
+     * Parses bounded, nested JCE fields.
+     * @param bytes one JCE payload
+     * @return immutable wire-order fields
+     * @throws IllegalArgumentException on malformed structure or limit violations
+     */
     public static List<Field> decode(byte[] bytes) {
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("JCE byte limit");
         return new Reader(bytes).fields(0, false);
     }
+    /**
+     * @param fields ordered decoded fields
+     * @param tag desired field number
+     * @return first matching field or null
+     */
     public static Field find(List<Field> fields, int tag) {
-        return fields.stream().filter(f -> f.tag == tag).findFirst().orElse(null);
+        // Schema projection and typed events repeatedly visit the same short, ordered list.
+        for (Field field : fields) if (field.tag == tag) return field;
+        return null;
     }
     static long number(List<Field> fields, int tag, long fallback) {
         Field f = find(fields, tag);
@@ -48,15 +80,29 @@ public final class Jce {
         if (f.type != 13) throw new IllegalArgumentException("Expected bytes at tag " + tag);
         return Base64.getDecoder().decode(f.text());
     }
+    /**
+     * @param parts wire fragments in order
+     * @return newly concatenated bytes
+     */
     public static byte[] concat(byte[]... parts) {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         for (byte[] part : parts) out.writeBytes(part);
         return out.toByteArray();
     }
+    /**
+     * @param tag field identifier from 0 to 255
+     * @param type wire type from 0 to 13
+     * @return encoded JCE field header
+     */
     public static byte[] head(int tag, int type) {
         if (tag < 0 || tag > 255 || type < 0 || type > 13) throw new IllegalArgumentException("Invalid JCE header");
         return tag < 15 ? new byte[]{(byte) (tag << 4 | type)} : new byte[]{(byte) (240 | type), (byte) tag};
     }
+    /**
+     * @param tag field identifier
+     * @param value signed integer
+     * @return a compact JCE integer field
+     */
     public static byte[] integer(int tag, long value) {
         if (value == 0) return head(tag, 12);
         int kind = value >= -128 && value <= 127 ? 0 : value >= -32768 && value <= 32767 ? 1
@@ -66,11 +112,21 @@ public final class Jce {
             case 2 -> out.putInt((int) value); default -> out.putLong(value); }
         return concat(head(tag, kind), out.array());
     }
+    /**
+     * @param tag field identifier
+     * @param value text to encode as UTF-8
+     * @return a length-prefixed JCE string field
+     */
     public static byte[] string(int tag, String value) {
         byte[] data = value.getBytes(StandardCharsets.UTF_8);
         return concat(head(tag, data.length < 256 ? 6 : 7), data.length < 256
                 ? new byte[]{(byte) data.length} : ByteBuffer.allocate(4).putInt(data.length).array(), data);
     }
+    /**
+     * @param tag field identifier
+     * @param value binary data
+     * @return a JCE byte sequence field
+     */
     public static byte[] blob(int tag, byte[] value) {
         return concat(head(tag, 13), head(0, 0), integer(0, value.length), value);
     }

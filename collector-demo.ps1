@@ -71,6 +71,12 @@ function Get-CollectorHealth([string]$Root) {
         $roomId = $entry[0]; $uid = $entry[1]
         $room = if ($snapshot) { $snapshot.rooms.$roomId } else { $null }
         if (-not $room -or $room.presenterUid -ne $uid) { $reasons.Add('room_identity_' + $roomId); continue }
+        if ((Test-Path -LiteralPath (Join-Path $Root ('STOP-' + $roomId))) -and $room.userStopped -and $room.state -eq 'CLOSED') {
+            $rooms[$roomId] = [ordered]@{presenterUid=$uid;state='CLOSED';userStopped=$true
+                stopReason='user_requested_room_stop';healthy=$false;rawBytes=0;receivedFrames=0;decodeErrors=0;reconnects=0}
+            continue
+        }
+        if (-not $room.recordingDirectory) { $reasons.Add('recording_path_' + $roomId); continue }
         $folder = [IO.Path]::GetFullPath($room.recordingDirectory)
         if (-not $folder.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
             $reasons.Add('recording_path_' + $roomId); continue
@@ -83,6 +89,7 @@ function Get-CollectorHealth([string]$Root) {
         $eventBytes = if($events){Get-CollectorFileLength $events.FullName}else{0}
         if ($rawBytes -le 0 -or $eventBytes -le 0) { $reasons.Add('no_recorded_data_' + $roomId) }
         if ($room.state -ne 'RUNNING' -or -not $room.healthy) { $reasons.Add('room_not_running_' + $roomId) }
+        if ($room.sdkMetrics.checkpointBlocked) { $reasons.Add('checkpoint_blocked_' + $roomId) }
         if (-not $room.lastProtocolAt -or
             ([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($room.lastProtocolAt)).TotalSeconds -gt 100) {
             $reasons.Add('stale_protocol_' + $roomId)
@@ -99,7 +106,7 @@ function Get-CollectorHealth([string]$Root) {
             lastDecodeError=$room.lastDecodeError;lastProtocolAt=$room.lastProtocolAt
             lastHeartbeatReplyAt=$room.lastHeartbeatReplyAt;lastWriteAt=$room.lastWriteAt
             rawBytes=$rawBytes;rawSegments=$rawFiles.Count;eventsBytes=$eventBytes
-            snapshots=$room.snapshots
+            snapshots=$room.snapshots;sdkMetrics=$room.sdkMetrics
         }
     }
     $canRestart = $snapshot -and $snapshot.application -eq 'huya-sdk-collector-demo' -and
@@ -119,16 +126,79 @@ function Get-CollectorHealth([string]$Root) {
     }
 }
 
+function Assert-CollectorRuntime([string]$Directory, [string]$ExpectedVersion) {
+    # Check the class providers and their embedded Maven coordinates, including renamed jars.
+    $classes = @{
+        'huya-collector-demo'='dev/huya/connect/demo/CollectorDemo.class'
+        'huya-connect-sdk'='dev/huya/connect/sdk/HuyaClient.class'
+        'jackson-annotations'='com/fasterxml/jackson/annotation/JsonProperty.class'
+        'jackson-core'='com/fasterxml/jackson/core/JsonFactory.class'
+        'jackson-databind'='com/fasterxml/jackson/databind/ObjectMapper.class'
+    }
+    $versions = @{}
+    try {
+        foreach ($jar in Get-ChildItem -LiteralPath $Directory -File -Filter '*.jar' -Force) {
+            $zip = [IO.Compression.ZipFile]::OpenRead($jar.FullName)
+            try {
+                $providers = @($classes.Keys | Where-Object { $zip.GetEntry($classes[$_]) })
+                if ($providers.Count -ne 1) { throw "Unexpected class providers in $($jar.Name)" }
+                $artifact = $providers[0]
+                if ($versions.ContainsKey($artifact)) { throw "Duplicate $artifact" }
+                $metadata = @($zip.Entries | Where-Object { $_.FullName -like "META-INF/maven/*/$artifact/pom.properties" })
+                if ($metadata.Count -ne 1) { throw "Missing or ambiguous metadata for $artifact" }
+                $reader = [IO.StreamReader]::new($metadata[0].Open())
+                try { $properties = ConvertFrom-StringData -StringData $reader.ReadToEnd() }
+                finally { $reader.Dispose() }
+                $version = $properties.version
+                if (-not $version -or $properties.artifactId -cne $artifact -or $jar.Name -cne "$artifact-$version.jar") {
+                    throw "Unexpected artifact identity for $($jar.Name)"
+                }
+                $versions[$artifact] = $version
+            } finally { $zip.Dispose() }
+        }
+        foreach ($artifact in $classes.Keys) {
+            if (-not $versions.ContainsKey($artifact)) { throw "Missing $artifact" }
+        }
+        $sdkVersion = $versions['huya-connect-sdk']
+        if ($sdkVersion -cne $versions['huya-collector-demo'] -or ($ExpectedVersion -and $sdkVersion -cne $ExpectedVersion)) {
+            throw 'Collector and SDK versions must match the intended build'
+        }
+    } catch { throw "Invalid collector runtime: $($_.Exception.Message)" }
+}
+
+function New-CollectorRuntime([string]$Directory) {
+    # Only the collector module stages its reactor dependencies. Never read target/dependency.
+    $destination = (New-Item -ItemType Directory -Path $Directory).FullName
+    [xml]$pom = Get-Content -LiteralPath (Join-Path $collectorProject 'pom.xml') -Raw
+    $version = $pom.project.version
+    Push-Location $collectorProject
+    try {
+        & mvn -q -pl collector-demo -am '-DskipTests' "-Dcollector.runtime=$destination" package | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'SDK Demo 构建失败' }
+        Copy-Item -LiteralPath "collector-demo/target/huya-collector-demo-$version.jar" -Destination $destination
+    } finally { Pop-Location }
+    Assert-CollectorRuntime $destination $version
+}
+
 function Start-Collector([string]$Root, [switch]$ReuseRuntime, [switch]$NoWatchdog) {
     New-Item -ItemType Directory -Path $Root -Force | Out-Null
     $launchLock = [IO.File]::Open((Join-Path $Root 'launcher.lock'), [IO.FileMode]::OpenOrCreate,
         [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
         $snapshot = Read-CollectorJson (Join-Path $Root 'status.json')
+        $stopFile = Join-Path $Root 'STOP'
+        $initialStop = Get-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+        if ($ReuseRuntime) {
+            # An earlier monitor/watchdog decision may be stale by the time the lock is acquired.
+            $health = Get-CollectorHealth $Root
+            if ($health.userStopped -or ($snapshot -and -not $health.shouldRestart)) { return $health }
+        }
         if (Test-CollectorIdentity $snapshot $Root) {
             if(-not $NoWatchdog){$null=Enable-CollectorWatchdog $Root}
             return Get-CollectorHealth $Root
         }
+        $launchId = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
+        $runtime = Join-Path $Root ('runtime/' + $launchId)
         if ($ReuseRuntime) {
             $launch = Read-CollectorJson (Join-Path $Root 'launch.json')
             if (-not $launch) { throw '缺少已部署运行包，未自动重新构建' }
@@ -136,65 +206,68 @@ function Start-Collector([string]$Root, [switch]$ReuseRuntime, [switch]$NoWatchd
             if (-not $source.StartsWith((Join-Path $Root 'runtime') + '\', [StringComparison]::OrdinalIgnoreCase)) {
                 throw '运行包路径不在本采集目录，未启动'
             }
-            $jars = @(Get-ChildItem -LiteralPath $source -Filter '*.jar' -File)
-            if ($jars.Count -lt 5) { throw '已部署运行包不完整，未自动重新构建' }
+            New-Item -ItemType Directory -Path $runtime | Out-Null
+            Get-ChildItem -LiteralPath $source -Filter '*.jar' -File -Force | Copy-Item -Destination $runtime
+            Assert-CollectorRuntime $runtime
+            $health = Get-CollectorHealth $Root
+            if ($health.userStopped -or ($snapshot -and -not $health.shouldRestart)) { return $health }
         } else {
-            Push-Location $collectorProject
-            try {
-                & mvn -q -pl collector-demo -am '-DskipTests' install
-                if ($LASTEXITCODE -ne 0) { throw 'SDK Demo 构建失败' }
-                & mvn -q -f collector-demo/pom.xml dependency:copy-dependencies '-DincludeScope=runtime'
-                if ($LASTEXITCODE -ne 0) { throw 'SDK Demo 依赖准备失败' }
-            } finally { Pop-Location }
-            $jars = @((Get-Item -LiteralPath (Join-Path $collectorProject 'collector-demo/target/huya-collector-demo-0.1.2.jar')))
-            $jars += @(Get-ChildItem -LiteralPath (Join-Path $collectorProject 'collector-demo/target/dependency') -Filter '*.jar' -File)
+            New-CollectorRuntime $runtime
+            # Only a manual start may consume the old global marker. Never clear per-room markers.
+            $currentStop = Get-Item -LiteralPath $stopFile -ErrorAction SilentlyContinue
+            if ($initialStop -and $currentStop -and $initialStop.LastWriteTimeUtc -eq $currentStop.LastWriteTimeUtc) {
+                Remove-Item -LiteralPath $stopFile
+            }
         }
-        $launchId = [DateTimeOffset]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0,8)
-        $runtime = Join-Path $Root ('runtime/' + $launchId)
-        New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-        $jars | Copy-Item -Destination $runtime
-        $stopFile = Join-Path $Root 'STOP'
-        if (Test-Path -LiteralPath $stopFile) { Remove-Item -LiteralPath $stopFile }
+        if (Test-Path -LiteralPath $stopFile) { return Get-CollectorHealth $Root }
         $java = (Get-Command java.exe -ErrorAction Stop).Source
         $arguments = @('-cp', ('"' + $runtime + '\*"'), 'dev.huya.connect.demo.CollectorDemo', '--data-dir', ('"' + $Root + '"'))
         $process = Start-CollectorProcess $java ($arguments -join ' ') $collectorProject `
             (Join-Path $runtime 'stdout.log') (Join-Path $runtime 'stderr.log')
         Write-CollectorJson (Join-Path $Root 'launch.json') @{pid=$process.Id;launchedAt=[DateTimeOffset]::UtcNow.ToString('o')
             runtimeDirectory=$runtime;isolated=(-not (Test-CollectorProcessInJob $process.Id))}
-        if(-not $NoWatchdog){$null=Enable-CollectorWatchdog $Root}
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds(45)
         do {
             Start-Sleep -Milliseconds 500
+            if (Test-Path -LiteralPath $stopFile) { return Get-CollectorHealth $Root }
             $process.Refresh()
             if ($process.HasExited) { throw "SDK Demo 启动退出，请检查 $runtime\stderr.log" }
             $current = Read-CollectorJson (Join-Path $Root 'status.json')
-            if ($current -and $current.pid -eq $process.Id -and $current.phase -eq 'running') { break }
+            if ($current -and $current.pid -eq $process.Id) {
+                if (-not $NoWatchdog) { $null=Enable-CollectorWatchdog $Root; $NoWatchdog=$true }
+                if ($current.phase -eq 'running') { break }
+            }
         } while ([DateTimeOffset]::UtcNow -lt $deadline)
         return Get-CollectorHealth $Root
     } finally { $launchLock.Dispose() }
 }
 
 function Stop-Collector([string]$Root) {
-    $launchLock = [IO.File]::Open((Join-Path $Root 'launcher.lock'), [IO.FileMode]::OpenOrCreate,
-        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    $launchLock = $null
     try {
-    $snapshot = Read-CollectorJson (Join-Path $Root 'status.json')
-    if (-not $snapshot) { throw '尚无采集状态' }
-    $identity = Test-CollectorIdentity $snapshot $Root
-    if (-not $identity -and (Get-Process -Id ([int]$snapshot.pid) -ErrorAction SilentlyContinue)) {
-        throw '无法确认进程身份，未发送停止请求'
-    }
-    # Persist stop intent even when an already-crashed process is stopped by the user.
-    [IO.File]::WriteAllText((Join-Path $Root 'STOP'), 'user_requested')
-    if ($identity) {
-        $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
-        while ((Test-CollectorIdentity $snapshot $Root) -and [DateTimeOffset]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 500 }
-        if (Test-CollectorIdentity $snapshot $Root) { throw '正常停止超时，未强制终止进程' }
-    }
+        try {
+            $launchLock = [IO.File]::Open((Join-Path $Root 'launcher.lock'), [IO.FileMode]::OpenOrCreate,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch [IO.IOException] {
+            # A launcher may hold this lock for the entire build/recovery. Signal it via STOP.
+            if (($_.Exception.GetBaseException().HResult -band 0xffff) -notin 32,33) { throw }
+        }
+        $snapshot = Read-CollectorJson (Join-Path $Root 'status.json')
+        if (-not $snapshot -and $launchLock) { throw '尚无采集状态' }
+        $identity = Test-CollectorIdentity $snapshot $Root
+        if ($snapshot -and -not $identity -and (Get-Process -Id ([int]$snapshot.pid) -ErrorAction SilentlyContinue)) {
+            throw '无法确认进程身份，未发送停止请求'
+        }
+        [IO.File]::WriteAllText((Join-Path $Root 'STOP'), 'user_requested')
+        if ($identity) {
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+            while ((Test-CollectorIdentity $snapshot $Root) -and [DateTimeOffset]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 500 }
+            if (Test-CollectorIdentity $snapshot $Root) { throw '正常停止超时，未强制终止进程' }
+        }
         $watchDeadline=[DateTimeOffset]::UtcNow.AddSeconds(15)
         while((Get-CollectorWatchdogInfo $Root).active -and [DateTimeOffset]::UtcNow -lt $watchDeadline){Start-Sleep -Milliseconds 200}
         return Get-CollectorHealth $Root
-    } finally { $launchLock.Dispose() }
+    } finally { if ($launchLock) { $launchLock.Dispose() } }
 }
 
 function Get-CollectorNotification($Previous, $Current, [bool]$Recovered) {
@@ -228,14 +301,20 @@ function Invoke-CollectorMonitor([string]$Root) {
         catch {$recovery='watchdog_attach_failed';$recoveryError=$_.Exception.Message}
     }
     if ($health.shouldRestart) {
-        try { $health = Start-Collector $Root -ReuseRuntime; $recovered = $health.healthy; $recovery = if($recovered){'restarted'}else{'restart_pending'} }
+        try {
+            $health = Start-Collector $Root -ReuseRuntime
+            if (-not $health.userStopped) {
+                $recovered = $health.healthy
+                $recovery = if ($recovered) { 'restarted' } elseif ($health.processAlive) { 'restart_pending' } else { 'restart_cancelled' }
+            }
+        }
         catch { $recovery = 'restart_failed'; $recoveryError = $_.Exception.Message }
     }
     $delta = [ordered]@{}
     if ($previous -and $previous.health.runId -eq $health.runId) {
         foreach($roomId in @('1995','527988')) {
             $room=$health.rooms[$roomId]; $old=$previous.health.rooms.$roomId
-            if ($room -and $old) {
+            if ($room -and $old -and -not $room.userStopped) {
                 $delta[$roomId]=@{receivedFrames=([long]$room.receivedFrames - [long]$old.receivedFrames)
                     rawBytes=([long]$room.rawBytes - [long]$old.rawBytes);decodeErrors=([long]$room.decodeErrors - [long]$old.decodeErrors)
                     reconnects=([long]$room.reconnects - [long]$old.reconnects)}

@@ -18,7 +18,8 @@ class RecordingTest {
         try (Recording recording = new Recording(directory, 1)) {
             recording.recordRaw(raw);
             for (var event : Protocol.decode(raw)) recording.recordEvent(event);
-            recording.recordRaw(raw);
+            recording.recordRaw(new RawFrame(raw.roomId(), raw.sessionId(), raw.connectionId(), 2,
+                    raw.receivedAt(), raw.direction(), raw.frameType(), raw.base64()));
         }
         List<String> before = Files.readAllLines(directory.resolve("raw-0001.ndjson"));
         var row = new ObjectMapper().readTree(before.get(0));

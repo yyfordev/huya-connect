@@ -10,6 +10,11 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Runnable example; prints counts rather than viewer content or session parameters. */
 public final class CaptureExample {
     private CaptureExample() { }
+    /**
+     * Prints counts only. For an offline check use {@code --replay DIRECTORY}.
+     * @param args replay arguments, or room, optional UID, duration in seconds and new recording directory
+     * @throws Exception on invalid arguments, connection failure or recording error
+     */
     public static void main(String[] args) throws Exception {
         if (args.length == 2 && args[0].equals("--replay")) {
             AtomicLong messages = new AtomicLong();

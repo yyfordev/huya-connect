@@ -81,10 +81,38 @@ class ProtocolTest {
         assertTrue(Protocol.decode(raw(Protocol.command(4, new byte[]{0, 0, 0, 4, 0}, 0)))
                 .stream().anyMatch(HuyaEvent.DecodeError.class::isInstance));
     }
-    @Test void roomResolutionRejectsRecommendationsAndMissingIdentity() throws Exception {
-        assertEquals("123", HuyaClient.resolveHtml("456", "var TT_PROFILE_INFO={\"lp\":123,\"profileRoom\":456};var tail=1;"));
+    private static final String LIVE_PAGE = """
+            var TT_PROFILE_INFO={"lp":"123","profileRoom":456};var tail=1;
+            var TT_ROOM_DATA={"profileRoom":456,"isOn":true,"isOff":false,"isReplay":false,
+                "recommendStatus":0,"isRedirectHuya":0,"liveId":"878"};
+            var player = {
+                stream: {"data":[{"gameLiveInfo":{"uid":123,"profileRoom":"456","liveId":878}}]}
+            };
+            """;
+
+    @Test void roomResolutionRequiresConsistentActiveRoomAndPresenter() throws Exception {
+        assertEquals("123", HuyaClient.resolveHtml("456", LIVE_PAGE));
+        for (String ambiguous : List.of(
+                LIVE_PAGE.replace("\"uid\":123", "\"uid\":124"),
+                LIVE_PAGE.replace("\"profileRoom\":\"456\"", "\"profileRoom\":\"555\""),
+                LIVE_PAGE.replace("\"liveId\":878", "\"liveId\":879"),
+                LIVE_PAGE.replace("\"isReplay\":false", "\"isReplay\":true"),
+                LIVE_PAGE.replace("\"isRedirectHuya\":0", "\"isRedirectHuya\":1"),
+                LIVE_PAGE.replace("\"recommendStatus\":0", "\"recommendStatus\":1"),
+                LIVE_PAGE.replace("\"lp\":\"123\"", "\"lp\":\"124\",\"lp\":\"123\""),
+                LIVE_PAGE + "var TT_PROFILE_INFO={\"lp\":124,\"profileRoom\":456};",
+                LIVE_PAGE.replace("stream:", "unknown:"),
+                "var TT_PROFILE_INFO={\"lp\":123,\"profileRoom\":456};var tail=1;")) {
+            assertThrows(java.io.IOException.class, () -> HuyaClient.resolveHtml("456", ambiguous));
+        }
         assertThrows(java.io.IOException.class, () -> HuyaClient.resolveHtml("456", "TT_PROFILE_INFO={\"lp\":123,\"profileRoom\":789};"));
         assertThrows(java.io.IOException.class, () -> HuyaClient.resolveHtml("456", "no metadata"));
+    }
+    @Test void offlinePageWithMatchingRoomAndStalePlayerCannotSelectAnUnrelatedPresenter() {
+        String offline = LIVE_PAGE.replace("\"isOn\":true,\"isOff\":false", "\"isOn\":false,\"isOff\":true")
+                .replace("\"liveId\":\"878\"", "\"liveId\":0");
+        assertThrows(java.io.IOException.class, () -> HuyaClient.resolveHtml("456", offline));
+        assertThrows(java.io.IOException.class, () -> HuyaClient.resolveHtml("456", LIVE_PAGE.replace("\"isOn\":true", "\"isOn\":false")));
     }
     @Test void wideUnknownUriCannotAliasCommonBusinessEvent() {
         var events = Protocol.decode(raw(v1((1L << 32) + 6501, 1, integer(0, 123))));

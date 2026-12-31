@@ -3,7 +3,7 @@
     <parent>
         <groupId>io.github.wujiiii</groupId>
         <artifactId>huya-connect-parent</artifactId>
-        <version>0.1.2</version>
+        <version>0.1.3</version>
     </parent>
     <artifactId>huya-collector-demo</artifactId>
     <dependencies>
@@ -19,4 +19,24 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+    <profiles>
+        <profile>
+            <id>collector-runtime</id>
+            <activation><property><name>collector.runtime</name></property></activation>
+            <build><plugins><plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.9.0</version>
+                <executions><execution>
+                    <id>stage-runtime</id>
+                    <phase>package</phase>
+                    <goals><goal>copy-dependencies</goal></goals>
+                    <configuration>
+                        <includeScope>runtime</includeScope>
+                        <outputDirectory>${collector.runtime}</outputDirectory>
+                    </configuration>
+                </execution></executions>
+            </plugin></plugins></build>
+        </profile>
+    </profiles>
 </project>

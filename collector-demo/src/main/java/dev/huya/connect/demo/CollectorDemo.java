@@ -69,15 +69,10 @@ public final class CollectorDemo implements AutoCloseable {
     }
     private void run() throws Exception {
         try {
-            Files.createDirectories(runDirectory);
-            for (Target target : TARGETS) {
-                RoomHealth tracker = new RoomHealth(); trackers.put(target.room, tracker);
-                HuyaClient client = HuyaClient.builder(target.room).presenterUid(target.uid).listener(tracker)
-                        .recording(runDirectory.resolve(target.room)).build();
-                clients.put(target.room, client); client.start();
-            }
+            startClients();
             while (!closed.get()) {
-                if (Files.exists(root.resolve("STOP"))) { stopReason = "user_requested"; break; }
+                if (globalStopRequested()) break;
+                stopRequestedRooms();
                 long free = Files.getFileStore(root).getUsableSpace();
                 if (free < MIN_FREE_BYTES) throw new IOException("Insufficient disk space; raw data retained");
                 for (HuyaClient client : clients.values()) {
@@ -93,13 +88,47 @@ public final class CollectorDemo implements AutoCloseable {
             throw e;
         } finally { close(); }
     }
+    boolean roomStopRequested(String roomId) { return Files.exists(root.resolve("STOP-" + roomId)); }
+    private boolean globalStopRequested() {
+        if (!Files.exists(root.resolve("STOP"))) return false;
+        stopReason = "user_requested";
+        return true;
+    }
+    void startClients() throws IOException {
+        if (globalStopRequested()) return;
+        Files.createDirectories(runDirectory);
+        for (Target target : TARGETS) {
+            if (globalStopRequested()) return;
+            if (roomStopRequested(target.room)) continue;
+            RoomHealth tracker = new RoomHealth(); trackers.put(target.room, tracker);
+            HuyaClient client = HuyaClient.builder(target.room).presenterUid(target.uid).listener(tracker)
+                    .recording(runDirectory.resolve(target.room)).build();
+            clients.put(target.room, client);
+            if (globalStopRequested()) return;
+            client.start();
+        }
+    }
+    void stopRequestedRooms() {
+        for (Target target : TARGETS) {
+            if (roomStopRequested(target.room)) {
+                HuyaClient client = clients.remove(target.room);
+                if (client != null) client.close();
+            }
+        }
+    }
     synchronized void publish(boolean terminal) throws IOException {
         Instant now = Instant.now();
-        Map<String, Object> rooms = new LinkedHashMap<>(); boolean allHealthy = clients.size() == TARGETS.size();
+        Map<String, Object> rooms = new LinkedHashMap<>(); boolean allHealthy = true;
         for (Target target : TARGETS) {
             HuyaClient client = clients.get(target.room);
+            if (client == null && roomStopRequested(target.room)) {
+                rooms.put(target.room, Map.of("presenterUid", target.uid, "state", "CLOSED",
+                        "userStopped", true, "stopReason", "user_requested_room_stop", "healthy", false));
+                continue;
+            }
             if (client == null) { allHealthy = false; continue; }
             Map<String, Object> room = trackers.get(target.room).snapshot(client.status(), now);
+            room.put("sdkMetrics", client.metrics());
             room.put("label", target.label); room.put("recordingDirectory", runDirectory.resolve(target.room).toString());
             rooms.put(target.room, room); allHealthy &= Boolean.TRUE.equals(room.get("healthy"));
         }

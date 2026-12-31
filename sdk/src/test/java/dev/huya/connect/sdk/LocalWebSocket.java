@@ -70,9 +70,13 @@ final class LocalWebSocket implements AutoCloseable {
             return data;
         }
         synchronized void send(byte[] data) throws IOException {
-            var out = socket.getOutputStream(); out.write(130);
+            fragment(2, true, data);
+        }
+        synchronized void fragment(int opcode, boolean last, byte[] data) throws IOException {
+            var out = socket.getOutputStream(); out.write(opcode | (last ? 128 : 0));
             if (data.length < 126) out.write(data.length);
-            else { out.write(126); out.write(data.length >>> 8); out.write(data.length & 255); }
+            else if (data.length <= 65535) { out.write(126); out.write(data.length >>> 8); out.write(data.length & 255); }
+            else { out.write(127); new java.io.DataOutputStream(out).writeLong(data.length); }
             out.write(data); out.flush();
         }
         synchronized void closeFrame(int code, String reason) throws IOException {

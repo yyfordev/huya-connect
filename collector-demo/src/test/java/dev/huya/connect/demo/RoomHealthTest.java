@@ -62,4 +62,15 @@ class RoomHealthTest {
         assertEquals("1199568157971", CollectorDemo.TARGETS.get(1).uid());
         assertEquals("527988", CollectorDemo.TARGETS.get(1).room());
     }
+    @Test void sdkMetricsAreSerializableWithoutViewerData(@TempDir Path root) throws Exception {
+        Path file = root.resolve("status.json");
+        try (var client = dev.huya.connect.sdk.HuyaClient.builder("1995").presenterUid("2272316519").build()) {
+            CollectorDemo.atomicJson(file, Map.of("sdkMetrics", client.metrics()));
+            var json = new com.fasterxml.jackson.databind.ObjectMapper().readTree(file.toFile()).get("sdkMetrics");
+            assertEquals(256, json.get("callbackCapacity").intValue());
+            assertEquals(128L * 1024 * 1024, json.get("callbackByteCapacity").longValue());
+            assertTrue(json.get("catalogReceivedAt").isNull());
+            assertFalse(json.has("payloadBase64")); assertFalse(json.has("senderUid"));
+        }
+    }
 }
