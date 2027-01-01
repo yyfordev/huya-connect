@@ -12,7 +12,7 @@ import static dev.huya.connect.sdk.Protocol.optionalNumber;
 /** Public display text is evidence of a notice only, never an authenticated purchase. */
 final class SuperFanNotices {
     private static final Pattern NOTICE = Pattern.compile(
-            "(开通|续费|续订)(?:了|成功)?\\s*(?:超级粉丝|超粉)\\s*(Plus)?(?!虎粮|卡|礼包|徽章|[a-z])",
+            "(开通|续费|续订)(?:了|成功)?\\s*(?:超级粉丝|超粉)\\s*+(Plus)?(?!\\s*(?:虎粮|卡|礼包|徽章|[a-z]))",
             Pattern.CASE_INSENSITIVE);
     private static final ObjectMapper JSON = new ObjectMapper(com.fasterxml.jackson.core.JsonFactory.builder()
             .streamReadConstraints(com.fasterxml.jackson.core.StreamReadConstraints.builder().maxNestingDepth(16).build()).build())
@@ -99,6 +99,10 @@ final class SuperFanNotices {
         if (!match.find()) return null;
         var product = match.group(2) == null ? SuperFan.Product.ORDINARY : SuperFan.Product.PLUS;
         var hint = "开通".equals(match.group(1)) ? SuperFan.Hint.OPEN_TEXT : SuperFan.Hint.RENEWAL;
+        if (match.find()) {
+            product = SuperFan.Product.UNKNOWN;
+            hint = SuperFan.Hint.UNKNOWN;
+        }
         return new SuperFan(message, target, user, product, hint, null, null, null, null, name, icon);
     }
 }

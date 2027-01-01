@@ -1,7 +1,7 @@
-# Huya Connect 0.1.3 发布说明
+# Huya Connect 0.1.4 发布说明
 
-- 源码仓库为 [yyfordev/huya-connect](https://github.com/yyfordev/huya-connect)，标签为 [v0.1.3](https://github.com/yyfordev/huya-connect/tree/v0.1.3)。沿用原 Maven 命名空间和 Java 包名。
-- 父 POM 为 `io.github.wujiiii:huya-connect-parent:0.1.3`，SDK 为 [io.github.wujiiii:huya-connect-sdk:0.1.3](https://central.sonatype.com/artifact/io.github.wujiiii/huya-connect-sdk/0.1.3)。业务项目只需要声明 SDK。
+- 源码仓库为 [yyfordev/huya-connect](https://github.com/yyfordev/huya-connect)，标签为 [v0.1.4](https://github.com/yyfordev/huya-connect/tree/v0.1.4)。沿用原 Maven 命名空间和 Java 包名。
+- 父 POM 为 `io.github.wujiiii:huya-connect-parent:0.1.4`，SDK 为 [io.github.wujiiii:huya-connect-sdk:0.1.4](https://central.sonatype.com/artifact/io.github.wujiiii/huya-connect-sdk/0.1.4)。业务项目只需要声明 SDK。
 - 发行制品包括父 POM、SDK POM、二进制 JAR、源码 JAR、Javadoc JAR、签名及校验文件。两个 Demo 仅提供源码。许可证为 [Apache-2.0](../LICENSE)。
 
 ## 维护者检查

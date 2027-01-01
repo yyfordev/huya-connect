@@ -1,5 +1,19 @@
 # 业务采集离线验收
 
+## 0.1.4 业务规则回归
+
+执行 `mvn -B -pl sdk -am verify`，使用合成事件和本地协议测试，不连接直播间。
+
+| 范围 | 回归测试 |
+| --- | --- |
+| 目录与 AI 扩展、免费礼物、支付来源监控 | [AiGiftTest](../sdk/src/test/java/dev/huya/connect/sdk/AiGiftTest.java)、[GiftPaymentTest](../sdk/src/test/java/dev/huya/connect/sdk/GiftPaymentTest.java) |
+| 单路连击、首部和内部缺组、混合计价、迟到回填、容量限制 | [GiftComboTest](../sdk/src/test/java/dev/huya/connect/sdk/GiftComboTest.java) |
+| 超粉标准估值、赠月、扭蛋奖档重数、守护费率与证据冲突 | [BusinessTest](../sdk/src/test/java/dev/huya/connect/sdk/BusinessTest.java)、[MembershipValuationTest](../sdk/src/test/java/dev/huya/connect/sdk/MembershipValuationTest.java) |
+
+具体计价条件见[业务与恢复](sdk-business.md)。下文保留 0.1.3 的历史测试与资源数据。
+
+## 0.1.3 历史验收
+
 2026-12-31，Windows 11、Temurin 17.0.18、Jackson 2.17.2。使用工作区开发源码的隔离副本。未订阅真实直播间，未启动正式采集或连接业务数据库。
 
 ## 回归范围

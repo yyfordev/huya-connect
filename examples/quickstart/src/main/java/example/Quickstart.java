@@ -15,17 +15,24 @@ import static dev.huya.connect.sdk.Jce.*;
 /** Exercise a two-item recording without a network connection or any real viewer data. */
 public final class Quickstart implements HuyaListener {
     private final List<HuyaPosition> items = new ArrayList<>();
+    private final HuyaGiftComboTracker combos = new HuyaGiftComboTracker(16);
 
     @Override public void onGift(HuyaEvent.Gift gift) {
         if (!"123".equals(gift.presenterUid()) || gift.payTotalRaw() != 200L
                 || gift.businessKey() == null || gift.message().payloadSha256().length() != 64)
             throw new IllegalStateException("Unexpected gift");
+        var result = combos.accept(gift, "123");
+        if (result.valuation().reason() != HuyaValuation.Reason.GAMEPLAY_INPUT
+                || result.quantityDelta() != 6 || result.valueDeltaYuan().signum() != 0)
+            throw new IllegalStateException("Unexpected gameplay value");
         items.add(gift.position());
         System.out.println("Gift index=" + gift.itemIndex() + " raw=" + gift.payTotalRaw());
     }
 
     @Override public void onGuardian(HuyaEvent.Guardian guardian) {
-        var decision = HuyaValuation.evaluate(guardian, "123");
+        // This fixture assumes a verified standard tariff. A real application supplies the evidence.
+        var proof = HuyaMembershipEvidence.forNotice(guardian, HuyaMembershipEvidence.GuardianRate.STANDARD);
+        var decision = HuyaValuation.evaluateMembership(guardian, "123", proof);
         if (decision.status() != HuyaValuation.Status.ELIGIBLE
                 || decision.valueYuan().compareTo(new BigDecimal("2628")) != 0)
             throw new IllegalStateException("Unexpected guardian");
@@ -61,8 +68,8 @@ public final class Quickstart implements HuyaListener {
     }
 
     private static RawFrame fixture() {
-        byte[] gift = concat(integer(0, 42), integer(2, 2), integer(3, 123), integer(4, 456),
-                string(20, "demo"), integer(41, 200));
+        byte[] gift = concat(integer(0, 21499), integer(2, 2), integer(3, 123), integer(4, 456),
+                integer(8, 2), integer(9, 3), string(20, "demo"), integer(39, 77), integer(41, 200));
         byte[] guard = concat(integer(0, 123), integer(3, 456), integer(5, 0), integer(6, 60),
                 integer(11, 2), integer(17, 2));
         byte[] batch = concat(string(0, "chat:123"), head(1, 9), integer(0, 2),

@@ -30,7 +30,7 @@ public interface HuyaListener {
     default void onGift(HuyaEvent.Gift gift) { }
     /** @param guardian guardian notice, including non-purchase entry notifications */
     default void onGuardian(HuyaEvent.Guardian guardian) { }
-    /** @param fan unpriced display or status evidence, possibly supplementary to a primary notice */
+    /** @param fan primary display notice or supplementary evidence, distinguished by primaryNotice() */
     default void onSuperFan(HuyaEvent.SuperFan fan) { }
     /** @param danmu chat message with optional sender and text */
     default void onDanmu(HuyaEvent.Danmu danmu) { }

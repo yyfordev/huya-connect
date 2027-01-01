@@ -192,6 +192,7 @@ class RoomQueryTest {
         CountDownLatch heartbeatWhileBlocked = new CountDownLatch(1);
         try (var ws = new LocalWebSocket((peer,n) -> {
             ready(peer);
+            boolean firstQuery = true;
             while (true) {
                 byte[] frame = peer.read();
                 if (opcode(frame) == 20) {
@@ -199,7 +200,8 @@ class RoomQueryTest {
                     if (blocked.getCount() == 0) heartbeatWhileBlocked.countDown();
                 } else if (opcode(frame) == 3 && text(header(frame), 6, "").equals("getGuardianCount")) {
                     assertTrue(allowResponse.await(2, TimeUnit.SECONDS));
-                    peer.send(ProtocolTest.v1(6249, 200, integer(0, 9)));
+                    if (firstQuery) peer.send(ProtocolTest.v1(6249, 200, integer(0, 9)));
+                    firstQuery = false;
                     peer.send(response(Math.toIntExact(number(header(frame), 4, -1)), "getGuardianCount", integer(0, 2)));
                 } else answer(peer, frame, 0);
             }
@@ -215,6 +217,8 @@ class RoomQueryTest {
             assertEquals(2L, future.get(1, TimeUnit.SECONDS).value()); // Response remains available for its own request.
             assertEquals(9L, client.roomInfo().guardianCount().value()); // Newer push remains the latest observation.
             release.countDown(); continuation.get(1, TimeUnit.SECONDS);
+            assertEquals(2L, client.refreshGuardianCount().get(1, TimeUnit.SECONDS).value());
+            assertEquals(2L, client.roomInfo().guardianCount().value()); // A query started after the push can replace it.
         } finally { allowResponse.countDown(); release.countDown(); }
     }
 }

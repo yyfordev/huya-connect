@@ -28,12 +28,17 @@ import static org.junit.jupiter.api.Assertions.*;
 class CatalogDeliveryTest {
     @TempDir Path dir;
 
-    private static byte[] catalog(int request, long price, Integer type) {
-        byte[] entry = concat(integer(0, 5), string(1, "gift"), integer(2, price),
+    private static byte[] product(long id, String name, Long price, Integer type) {
+        byte[] entry = concat(integer(0, id), string(1, name), price == null ? new byte[0] : integer(2, price),
                 type == null ? new byte[0] : integer(8, type));
-        byte[] item = concat(string(0, "resource-id"), integer(1, 1), blob(2, entry));
-        return response(request, "getResourceInfo", concat(vector(0, concat(integer(0, 1), vector(1, item))),
-                string(1, "version-" + price), integer(2, 0), integer(4, 1)));
+        return concat(string(0, "resource-" + id), integer(1, 1), blob(2, entry));
+    }
+    private static byte[] directory(int request, String version, byte[]... items) {
+        return response(request, "getResourceInfo", concat(vector(0, concat(integer(0, 1), vector(1, items))),
+                string(1, version), integer(2, 0), integer(4, 1)));
+    }
+    private static byte[] catalog(int request, long price, Integer type) {
+        return directory(request, "version-" + price, product(5, "gift", price, type));
     }
     private static RawFrame frame(long n, String connection, byte[] payload) {
         return new RawFrame("456", "s", connection, n, Instant.EPOCH.plusSeconds(n),
@@ -138,6 +143,57 @@ class CatalogDeliveryTest {
         Files.delete(dir.resolve("raw-0001.ndjson"));
         assertThrows(IOException.class,()->Replay.readAfter(dir,gifts.get(0).position(),collect(gifts)));
     }
+    @Test void replayExcludesGameplayInputsButKeepsTheSeparateRewardAfterResume() throws Exception {
+        byte[] resources = directory(101, "winter",
+                product(34253, "小财神", 6600L, 3), product(34227, "财神到", 6600L, 1),
+                product(34197, "惊喜礼花", 100L, 3));
+        byte[] input = concat(integer(0, 34253), integer(2, 1), integer(3, 123), integer(4, 456),
+                string(20, "小财神"), integer(27, 7), integer(41, 6600));
+        byte[] reward = concat(integer(0, 34227), integer(2, 1), integer(3, 123), integer(4, 456),
+                string(20, "财神到"), integer(27, 8), integer(41, 6600));
+        try (var out = new Recording(dir)) {
+            out.recordRaw(frame(1, "a", resources));
+            out.recordRaw(frame(2, "a", batch(item(6501, 10, input), item(6501, 11, reward),
+                    item(6501, 12, gift(34197, 200)))));
+        }
+        var gifts = new ArrayList<HuyaEvent.Gift>();
+        Replay.read(dir, collect(gifts));
+        assertEquals(3, gifts.size());
+        var excluded = new HuyaValuation(HuyaValuation.Status.EXCLUDED, null, HuyaValuation.Reason.GAMEPLAY_INPUT);
+        var counted = new HuyaValuation(HuyaValuation.Status.ELIGIBLE, new BigDecimal("66.00"),
+                HuyaValuation.Reason.GIFT_AMOUNT);
+        assertEquals(List.of(excluded, counted, excluded),
+                gifts.stream().map(g -> HuyaValuation.evaluate(g, "123")).toList());
+        var first = gifts.get(0);
+        assertEquals("小财神", first.giftName());
+        assertTrue(first.matchesCatalogPrice());
+        assertArrayEquals(input, Base64.getDecoder().decode(first.message().payloadBase64()));
+        assertEquals(HuyaMessageKey.Comparison.DISTINCT, HuyaMessageKey.compare(first, gifts.get(1)));
+        assertEquals(HuyaValuation.Reason.OTHER_PRESENTER, HuyaValuation.evaluate(first, "456").reason());
+        gifts.clear();
+        Replay.readAfter(dir, first.position(), collect(gifts));
+        assertEquals(List.of(counted, excluded), gifts.stream().map(g -> HuyaValuation.evaluate(g, "123")).toList());
+    }
+    @Test void typeThreeIsExcludedByObservedTypeEvenWhenPriceOrAmountIsUnavailable() throws Exception {
+        try (var out = new Recording(dir)) {
+            out.recordRaw(frame(1, "a", directory(101, "before", product(5, "gift", null, 3))));
+            out.recordRaw(frame(2, "a", batch(item(6501, 1, gift(5, 100)), item(6501, 2, gift(5, 0)),
+                    item(6501, 3, concat(integer(0, 5), integer(3, 123), integer(4, 456))))));
+            out.recordRaw(frame(3, "a", catalog(102, 50, 2)));
+            out.recordRaw(frame(4, "a", batch(item(6501, 4, gift(5, 100)), item(6501, 5, gift(5, 0)))));
+        }
+        var gifts = new ArrayList<HuyaEvent.Gift>();
+        Replay.read(dir, collect(gifts));
+        assertEquals(5, gifts.size());
+        for (var g : gifts.subList(0, 3)) {
+            assertEquals(INCOMPLETE, g.catalog().status());
+            assertEquals(3, g.catalog().propsTypeRaw());
+            assertEquals(new HuyaValuation(HuyaValuation.Status.EXCLUDED, null, HuyaValuation.Reason.GAMEPLAY_INPUT),
+                    HuyaValuation.evaluate(g, "123", Set.of("777")));
+        }
+        assertEquals(HuyaValuation.Reason.GIFT_AMOUNT, HuyaValuation.evaluate(gifts.get(3), "123").reason());
+        assertEquals(HuyaValuation.Reason.ZERO_AMOUNT, HuyaValuation.evaluate(gifts.get(4), "123").reason());
+    }
     @Test void tenComboItemsAreIndependentAndZeroIsNotReplacedByPrice() throws Exception {
         var items = new byte[13][];
         for (int i=0; i<items.length; i++) {
@@ -170,7 +226,9 @@ class CatalogDeliveryTest {
         try (var ws = new LocalWebSocket((peer,n) -> {
             RoomQueryTest.ready(peer);
             for (int i=0;i<5;i++) peer.read();
-            peer.send(pushed); peer.send(ProtocolTest.v1(6501,9,gift(5,200))); peer.consume();
+            peer.send(pushed);
+            peer.send(ProtocolTest.v1(6501, 9, concat(gift(5, 0), integer(27, 8))));
+            peer.consume();
         }); var client = RoomQueryTest.builder(ws,URI.create("http://127.0.0.1:1/unused")).recording(dir)
                 .listener(new HuyaListener() {
                     @Override public void onGift(HuyaEvent.Gift g) {
@@ -184,6 +242,12 @@ class CatalogDeliveryTest {
             assertTrue(done.await(4,TimeUnit.SECONDS));
             var metrics = client.metrics();
             assertEquals(4, metrics.giftMessagesReceived()); assertEquals(2,metrics.giftEventsDecoded());
+            var payments = client.giftPaymentMetrics();
+            assertEquals(1, payments.missingPayType().positive());
+            assertEquals(1, payments.byPayType().get(8L).zero());
+            assertEquals(0, payments.unexpectedCombinations());
+            assertEquals(0, payments.unknownPayType().total());
+            assertNull(payments.lastUnknownPayType());
             assertEquals(2, metrics.giftDecodeFailures()); assertEquals(1, metrics.businessDecodeErrors());
             assertEquals(2, metrics.decodeErrors()); assertEquals(1,metrics.unknownUriMessages());
             assertEquals(1, metrics.guardianNotices()); assertEquals(1,metrics.guardianEntries());
@@ -196,5 +260,10 @@ class CatalogDeliveryTest {
         var retry = new ArrayList<HuyaEvent.Gift>();
         Replay.readAfter(dir,committed,collect(retry));
         assertEquals(received,retry);
+        var payments = new HuyaGiftPaymentMetrics.Tracker();
+        Replay.readAfter(dir, committed, payments);
+        assertEquals(1, payments.snapshot().missingPayType().positive());
+        assertEquals(1, payments.snapshot().byPayType().get(8L).zero());
+        assertEquals(HuyaValuation.Reason.ZERO_AMOUNT, HuyaValuation.evaluate(retry.get(1), "123").reason());
     }
 }

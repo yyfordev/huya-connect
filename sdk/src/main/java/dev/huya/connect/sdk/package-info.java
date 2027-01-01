@@ -25,6 +25,12 @@
  * Use {@link dev.huya.connect.sdk.HuyaMessageKey} for cross-session comparison and
  * {@link dev.huya.connect.sdk.Replay#readAfter} to resume from committed work.
  * {@link dev.huya.connect.sdk.HuyaValuation} provides optional standard values, never proof
- * of a payment or settlement. Recordings can include personal data. Redact before sharing.
+ * of a payment or settlement. Use {@link dev.huya.connect.sdk.HuyaMembershipEvidence}
+ * with {@link dev.huya.connect.sdk.HuyaValuation#evaluateMembership} for a receipt-specific
+ * replacement based on independently matched terms. For single-feed gift aggregation, reuse a bounded
+ * {@link dev.huya.connect.sdk.HuyaGiftComboTracker} across callbacks. Apply its signed
+ * {@link dev.huya.connect.sdk.HuyaGiftComboTracker.Result#valueDeltaYuan()} even when
+ * a late correction has zero quantity delta.
+ * Recordings can include personal data. Redact before sharing.
  */
 package dev.huya.connect.sdk;

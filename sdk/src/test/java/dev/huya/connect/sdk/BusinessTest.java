@@ -96,7 +96,7 @@ class BusinessTest {
         return concat(integer(0,123), RoomQueryTest.vector(2,RoomQueryTest.vector(2,
                 string(0,"viewer"),string(0,"为主播开通了"),string(0,text))),integer(6,0));
     }
-    @Test void superFanEvidenceNeverCreatesPaidMonthsOrValue() {
+    @Test void superFanPricesOnlyThePrimaryNoticeEvenWhenTheUserIdIsUnavailable() {
         var ordinary = only(HuyaEvent.SuperFan.class,2001231,51,rich("超粉"));
         var plus = only(HuyaEvent.SuperFan.class,2001231,52,rich("超粉Plus"));
         var renewal = only(HuyaEvent.SuperFan.class,10079,53,concat(head(0,10),string(0,"续费超粉"),head(0,11),integer(2,123)));
@@ -108,20 +108,67 @@ class BusinessTest {
         assertFalse(renewal.primaryNotice()); assertEquals(HuyaEvent.SuperFan.Hint.RENEWAL,renewal.hint());
         assertEquals("12345",state.userUid()); assertEquals(999L,state.expiresAtRaw());
         assertEquals(HuyaEvent.SuperFan.Hint.UNKNOWN,state.hint());
-        for (var event : List.of(ordinary,plus,renewal,state)) {
+        assertEquals(new BigDecimal("6.00"), HuyaValuation.evaluate(ordinary, "123").valueYuan());
+        assertEquals(new BigDecimal("30.00"), HuyaValuation.evaluate(plus, "123").valueYuan());
+        for (var event : List.of(renewal,state)) {
             var value = HuyaValuation.evaluate(event,"123");
             assertEquals(HuyaValuation.Status.UNPRICED,value.status()); assertNull(value.valueYuan());
         }
-        for (String unrelated : List.of("超粉虎粮", "守护", "爵位")) {
+        for (String unrelated : List.of("超粉虎粮", "超粉 Plus 礼包", "超粉 卡", "守护", "爵位")) {
             assertTrue(Protocol.decode(ProtocolTest.raw(ProtocolTest.v1(2001231,55,rich(unrelated))))
                     .stream().noneMatch(HuyaEvent.SuperFan.class::isInstance));
         }
     }
+    @Test void renewalUsesOnePrimaryNoticeRegardlessOfDisplayCopiesOrViewerUid() {
+        byte[] block = RoomQueryTest.vector(2, string(2, "icon"), string(0, "viewer"),
+                string(0, " 为主播续费了 "), string(0, "超级粉丝 plus"));
+        byte[] body = concat(integer(0, 123), RoomQueryTest.vector(1, block), RoomQueryTest.vector(2, block, block),
+                integer(6, 999));
+        var events = Protocol.decode(ProtocolTest.raw(ProtocolTest.v1(2001231, 70, body)));
+        var notices = events.stream().filter(HuyaEvent.SuperFan.class::isInstance)
+                .map(HuyaEvent.SuperFan.class::cast).toList();
+        assertEquals(1, notices.size());
+        var fan = notices.get(0);
+        assertEquals("999", fan.userUid());
+        assertEquals(HuyaEvent.SuperFan.Hint.RENEWAL, fan.hint());
+        assertEquals(new HuyaValuation(HuyaValuation.Status.ELIGIBLE, new BigDecimal("30.00"),
+                HuyaValuation.Reason.SUPER_FAN_STANDARD), HuyaValuation.evaluate(fan, "123"));
+        assertEquals(HuyaMessageKey.Comparison.DUPLICATE,
+                HuyaMessageKey.compare(fan, only(HuyaEvent.SuperFan.class, 2001231, 70, body)));
+        assertEquals(HuyaMessageKey.Comparison.DISTINCT,
+                HuyaMessageKey.compare(fan, only(HuyaEvent.SuperFan.class, 2001231, 71, body)));
+        assertEquals(HuyaMessageKey.Comparison.CONFLICT,
+                HuyaMessageKey.compare(fan, only(HuyaEvent.SuperFan.class, 2001231, 70, rich("超粉"))));
+    }
+    @Test void primaryNoticeRequiresIncomingDirectionMatchingPresenterStableKeyAndKnownProduct() {
+        byte[] ordinary = rich("超粉");
+        var fan = only(HuyaEvent.SuperFan.class, 2001231, 1, ordinary);
+        assertEquals(HuyaValuation.Reason.OTHER_PRESENTER, HuyaValuation.evaluate(fan, "456").reason());
+        assertEquals(HuyaValuation.Reason.MISSING_IDENTITY, HuyaValuation.evaluate(fan, null).reason());
+        assertEquals(HuyaValuation.Reason.UNSTABLE_ID,
+                HuyaValuation.evaluate(only(HuyaEvent.SuperFan.class, 2001231, 0, ordinary), "123").reason());
+        var out = new RawFrame("123", "session", "connection", 2, java.time.Instant.EPOCH,
+                "out", "BinaryWebSocketFrame", fan.raw().base64());
+        var sent = Protocol.decode(out).stream().filter(HuyaEvent.SuperFan.class::isInstance)
+                .map(HuyaEvent.SuperFan.class::cast).findFirst().orElseThrow();
+        assertEquals(HuyaValuation.Reason.NOT_APPLICABLE, HuyaValuation.evaluate(sent, "123").reason());
+        byte[] plus = RoomQueryTest.vector(2, string(0, "开通超粉Plus"));
+        for (var body : List.of(concat(ordinary, RoomQueryTest.vector(1, plus)), rich("超粉和续费超粉Plus"),
+                concat(ordinary, string(3, "{bad")))) {
+            var ambiguous = only(HuyaEvent.SuperFan.class, 2001231, 2, body);
+            assertEquals(new HuyaValuation(HuyaValuation.Status.PENDING, null, HuyaValuation.Reason.UNKNOWN_PRODUCT),
+                    HuyaValuation.evaluate(ambiguous, "123"));
+        }
+        var duplicate = Protocol.decode(ProtocolTest.raw(ProtocolTest.v1(2001231, 3, concat(ordinary, integer(0, 456)))));
+        assertFalse(duplicate.stream().anyMatch(HuyaEvent.SuperFan.class::isInstance));
+        assertTrue(duplicate.stream().anyMatch(HuyaEvent.DecodeError.class::isInstance));
+    }
     @Test void specialInputsNeverCountEvenWithPositiveAmount() {
-        for (long id : List.of(20261L,33373L,777L)) {
+        for (long id : List.of(20261L,33373L,21499L,34197L,34253L,777L)) {
             var g = only(HuyaEvent.Gift.class,6501,8,gift(id,9000));
             var decision = HuyaValuation.evaluate(g,"123",Set.of("777"));
             assertEquals(HuyaValuation.Status.EXCLUDED,decision.status());
+            assertEquals(HuyaValuation.Reason.GAMEPLAY_INPUT,decision.reason());
             assertNull(decision.valueYuan());
         }
     }
@@ -143,6 +190,7 @@ class BusinessTest {
         assertEquals("icon",fan.displayIcon());
         var conflicting = only(HuyaEvent.SuperFan.class,2001231,1,concat(rich("超粉"),string(3,"{\"barrage_name\":\"超粉Plus开通富文本曝光\"}")));
         assertEquals(HuyaEvent.SuperFan.Product.UNKNOWN,conflicting.product());
+        assertEquals(HuyaValuation.Status.PENDING, HuyaValuation.evaluate(conflicting, "123").status());
     }
     @Test void fiveGiftsDispatchOnceEachAndResumeInsideTheBatch() throws Exception {
         var frame = ProtocolTest.raw(batch(item(6501,1,gift(1,10)),item(6501,2,gift(2,20)),item(6501,3,gift(3,30)),

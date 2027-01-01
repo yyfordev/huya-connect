@@ -75,6 +75,7 @@ public record HuyaClientMetrics(
 
     /** Mutated under the client lock except for the independent callback thread's telemetry. */
     static final class Counters {
+        final HuyaGiftPaymentMetrics.Tracker giftPayments = new HuyaGiftPaymentMetrics.Tracker();
         long received, sent, receivedBytes, sentBytes, messages, unknown, danmu;
         long giftMessages, gifts, guardians, entries, fanNotices, fanEvidence, errors, businessErrors;
         Instant lastReceived, lastProtocol, lastHeartbeat, lastMessage, lastDanmu, lastGift, lastGuardian;
@@ -105,8 +106,9 @@ public record HuyaClientMetrics(
                     if (m.name() == null && m.uri() != 10079) unknown++;
                     if (m.decodeError() == null) lastMessage = at;
                     if (m.uri() == 6501) giftMessages++;
-                } else if (event instanceof HuyaEvent.Gift) {
+                } else if (event instanceof HuyaEvent.Gift gift) {
                     gifts++; lastGift = at;
+                    giftPayments.onGift(gift);
                 } else if (event instanceof HuyaEvent.Danmu) {
                     danmu++; lastDanmu = at;
                 } else if (event instanceof HuyaEvent.Guardian g) {

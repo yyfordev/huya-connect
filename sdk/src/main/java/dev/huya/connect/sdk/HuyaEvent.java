@@ -143,6 +143,9 @@ public interface HuyaEvent {
     record Danmu(Message message, String senderUid, String senderName, String content) implements Business { }
     /**
      * Gift broadcast for URI 6501. Quantities and amounts are nullable protocol values.
+     * Use {@link HuyaValuation} to exclude explicit zeros and validate the total.
+     * {@link HuyaGiftComboTracker} restores incremental quantities without modifying this event.
+     * {@link HuyaGiftPaymentMetrics} groups observations independently of valuation.
      * @param message original push
      * @param presenterUid recipient UID
      * @param senderUid sender UID
@@ -154,7 +157,7 @@ public interface HuyaEvent {
      * @param group group number
      * @param comboSequenceId combo identifier, not an order key
      * @param payId payment reference, possibly empty
-     * @param payTypeRaw payment type code
+     * @param payTypeRaw optional payment source code for diagnostics only
      * @param payTotalRaw reported amount for this push, not net income
      * @param protocolRoomId room ID carried in the payload, possibly zero
      * @param homeOwnerUid room owner
@@ -239,14 +242,27 @@ public interface HuyaEvent {
         /** @return true if a nonblank payment reference was observed */
         public boolean hasPayId() { return payId != null && !payId.isBlank(); }
         /** @return true if the broadcast contains a nonzero combo identifier */
-        public boolean hasCombo() { return comboSequenceId != null && !"0".equals(comboSequenceId); }
+        public boolean hasCombo() {
+            return comboSequenceId != null && !comboSequenceId.isBlank() && !"0".equals(comboSequenceId);
+        }
+        /**
+         * @return validated AI identity and unit price, or null for absent or inconsistent extensions.
+         * Quantity, total and business eligibility are checked separately by {@link HuyaValuation}.
+         */
+        @com.fasterxml.jackson.annotation.JsonProperty("aiGift")
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        public HuyaAiGift aiGift() { return HuyaAiGift.inspect(giftId, businessData).product(); }
         /**
          * Compares directory unit price times quantity to the reported amount without overflow.
          * @return whether the values match, or null when any input is missing
          */
         public Boolean matchesCatalogPrice() {
             if (payTotalRaw == null || count == null || catalog.priceRaw() == null) return null;
-            return BigInteger.valueOf(catalog.priceRaw()).multiply(BigInteger.valueOf(count)).equals(BigInteger.valueOf(payTotalRaw));
+            return matchesUnitPrice(catalog.priceRaw());
+        }
+        boolean matchesUnitPrice(long priceRaw) {
+            return count != null && payTotalRaw != null && BigInteger.valueOf(priceRaw)
+                    .multiply(BigInteger.valueOf(count)).equals(BigInteger.valueOf(payTotalRaw));
         }
     }
     /**
@@ -315,7 +331,8 @@ public interface HuyaEvent {
         public BigDecimal standardValueYuan() { return HuyaValuation.guardianValue(this); }
     }
     /**
-     * Observation-only evidence. No paid term, price or settlement is inferred.
+     * A primary notice or supplementary evidence. {@link HuyaValuation} can assign a standard
+     * value to a primary notice without inferring the paid term, actual price or settlement.
      * @param message source push
      * @param presenterUid associated presenter
      * @param userUid user identifier when explicitly available

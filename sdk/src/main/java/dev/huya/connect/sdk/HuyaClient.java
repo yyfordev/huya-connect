@@ -106,6 +106,10 @@ public final class HuyaClient implements AutoCloseable {
         return counters.snapshot(callbacks.getQueue().size(), options.capacity, callbackBytes.get(),
                 options.callbackByteCapacity, recorder);
     }
+    /** @return lifetime payment-code and amount diagnostics for decoded inbound gifts before dispatch */
+    public synchronized HuyaGiftPaymentMetrics giftPaymentMetrics() {
+        return counters.giftPayments.snapshot();
+    }
     /**
      * Reads the current connection snapshot without sending any requests. Values reset on disconnect.
      * @return immutable observations with explicit per-field outcomes
@@ -162,7 +166,7 @@ public final class HuyaClient implements AutoCloseable {
         return (CompletableFuture<HuyaQueryResult<T>>) (CompletableFuture<?>) beginQuery(c, kind, c.nextRequest++).future.copy();
     }
     private synchronized Pending beginQuery(Connection c, RoomQueries.Kind kind, int requestId) {
-        Pending p = new Pending(kind, requestId); c.pending.put(kind, p);
+        Pending p = new Pending(kind, requestId, sequence); c.pending.put(kind, p);
         try { control.execute(() -> sendQuery(c, p)); }
         catch (RejectedExecutionException e) { finishQuery(c, p, null, "Query scheduling closed", null, null, HuyaQueryResult.Outcome.UNKNOWN); }
         return p;
@@ -221,8 +225,9 @@ public final class HuyaClient implements AutoCloseable {
         var result = new HuyaQueryResult<>(presenterUid, c.id, Integer.toString(p.id), p.at, receivedAt, outcome,
                 value, detail, sha, evidence);
         HuyaQueryResult<?> old = roomValues.get(p.kind);
-        // A query sent before a newer push must not overwrite that push on delayed completion.
-        if (!(old.evidence() instanceof HuyaEvent.Message) || !old.receivedAt().isAfter(p.at)) roomValues.put(p.kind, result);
+        // The clock can give a query and the following push the same timestamp.
+        if (!(old.evidence() instanceof HuyaEvent.Message push) || push.raw().sequence() <= p.sequenceAtStart)
+            roomValues.put(p.kind, result);
         p.future.completeAsync(() -> result);
     }
     private synchronized void timeoutQueries(Connection c) {
@@ -259,9 +264,12 @@ public final class HuyaClient implements AutoCloseable {
     }
     private static final class Pending {
         final RoomQueries.Kind kind; final int id; final Instant at = Instant.now(); final long created = System.nanoTime();
+        final long sequenceAtStart;
         final CompletableFuture<HuyaQueryResult<Object>> future = new CompletableFuture<>();
         CompletableFuture<HttpResponse<byte[]>> http;
-        Pending(RoomQueries.Kind kind, int id) { this.kind = kind; this.id = id; }
+        Pending(RoomQueries.Kind kind, int id, long sequenceAtStart) {
+            this.kind = kind; this.id = id; this.sequenceAtStart = sequenceAtStart;
+        }
     }
 
     private void connect() {

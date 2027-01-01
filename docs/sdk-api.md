@@ -1,6 +1,6 @@
-# Java API 参考 · 0.1.3
+# Java API 参考 · 0.1.4
 
-包名 `dev.huya.connect.sdk` · [引入与示例](../README.md) · [完整 Javadoc](https://javadoc.io/doc/io.github.wujiiii/huya-connect-sdk/0.1.3/index.html) · [业务口径](sdk-business.md)
+包名 `dev.huya.connect.sdk` · [引入与示例](../README.md) · [完整 Javadoc](https://javadoc.io/doc/io.github.wujiiii/huya-connect-sdk/0.1.4/index.html) · [业务口径](sdk-business.md)
 
 ## 1. HuyaClient 与 Builder
 
@@ -23,6 +23,7 @@
 | `status()` | `HuyaStatus` | 状态、房间、主播、当前连接、状态变更时间和说明。 |
 | `roomInfo()` | `HuyaRoomInfo` | 当前连接的查询快照，未查到的值为 UNKNOWN。 |
 | `metrics()` | `HuyaClientMetrics` | 实例累计指标，在回调阻塞时也能从业务线程查询。 |
+| `giftPaymentMetrics()` | `HuyaGiftPaymentMetrics` | 实例累计的入站礼物支付来源与金额异常快照，在业务回调前按已解析的 Gift 计数。 |
 | `close()` | `void` | 幂等释放。非回调线程最多等待 5 秒排空回调。关闭后请创建新实例。 |
 
 正常连接依次进入 `NEW → CONNECTING → REGISTERING → RUNNING`。网络或注册异常会进入 `BACKOFF` 后重试。资源溢出、录制失败会进入 `FAILED`，主动关闭会进入 `CLOSED`。两者均为终态。使用有超时的等待时，请同时决定超时后是否关闭客户端。
@@ -53,7 +54,7 @@
 | `onEvent` | HuyaEvent | 包含 Command、Snapshot、Message、业务事件及 DecodeError。 |
 | `onGift` | HuyaEvent.Gift | 6501。按收礼主播和稳定键判断，不额外累计其 Message。 |
 | `onGuardian` | HuyaEvent.Guardian | 1020001。区分开通、续费、入场和未知。 |
-| `onSuperFan` | HuyaEvent.SuperFan | 展示、补充提示或状态证据，不推测价格。 |
+| `onSuperFan` | HuyaEvent.SuperFan | 主通知、补充提示或状态证据。仅主通知参与 0.1.4 的标准估值。 |
 | `onDanmu` / `onEntry` | Danmu / Entry | 弹幕或入场，注意观众隐私。 |
 | `onLive` | Live | 开播或下播通知。当前场次、回放标志可检查底层字段。 |
 | `onDecodeError` | DecodeError | 检查 stage、uri、itemIndex、reason，再用 raw() 追溯。 |
@@ -74,13 +75,69 @@
 | `Gift` 归属 | protocolRoomId、homeOwnerUid、presenterUid、presenterName、presenterAvatar、senderUid、senderName、senderAvatar、sendContent |
 | `Gift` 数量与支付 | giftId、giftName、count、countByGroup、group、comboSequenceId、comboStatusRaw、comboScoreRaw、payId、payTypeRaw、payTotalRaw、hasCombo()、hasPayId() |
 | `Gift` 扩展 | multiSendRaw、eventTypeRaw、businessRaw、extraUids、businessData、catalog()、matchesCatalogPrice() |
+| `Gift.aiGift()` | 返回 `HuyaAiGift` 或 null。含十进制商品 ID `propsId()`、正单价原值 `priceRaw()`、可空用途类型 `propsUseTypeRaw()` 和可空创作等级 `createLevelRaw()`。原始扩展仍在 `businessData()`。 |
 | `HuyaCatalogMatch` | status、catalogVersion、catalogReceivedAt、catalogResponseSha256、catalogSequence、priceRaw、propsTypeRaw。价量校验为 null 表示缺少比较条件。 |
 | `Guardian` | presenterUid、presenterName、presenterAvatar、guardianUid、guardianName、guardianAvatar、levelRaw、previousLevelRaw、nobleLevelRaw、noticeTypeRaw、operationTypeRaw、operation()、guardTypeRaw、guardName、gameId、openDays、commemorateDayRaw、endTimeRaw、accompanyDays、standardValueYuan() |
 | `SuperFan` | presenterUid、userUid、product、hint、operationTypeRaw、varietyRaw、flagRaw、expiresAtRaw、displayName、displayIcon、primaryNotice()。昵称和图标只能用于展示。 |
 
-`HuyaMessageKey.compare(a, b)` 按主播、平台、URI、非零消息 ID 和载荷摘要给出 DISTINCT、DUPLICATE、CONFLICT 或 UNSTABLE。SDK 不保存跨会话的去重表。业务落库应增加租户范围。
+`HuyaMessageKey.compare(a, b)` 按主播、平台、URI、非零消息 ID 和载荷摘要给出 DISTINCT、DUPLICATE、CONFLICT 或 UNSTABLE。SDK 不持久化去重表。业务落库应增加租户范围。
 
 `HuyaValuation.evaluate(event, targetUid, inputGiftIds)` 返回 status、reason 和可空的 valueYuan。两参数重载没有额外玩法投入 ID。使用 `ELIGIBLE` 数值前仍需验证收据是否已经处理。其他状态为 EXCLUDED、PENDING 或 UNPRICED。具体条件和目录关联见[业务采集与恢复](sdk-business.md)。
+
+0.1.4 的两个重载均将接收时点目录中 `propsTypeRaw() == 3` 的目标礼物判为 `EXCLUDED / GAMEPLAY_INPUT`，`valueYuan` 为 null。原 Gift 和目录证据仍会交付。此规则只看礼物目录的 `iPropsType`，不按支付类型、AI 用途类型或守护档位判断。
+
+玩法投入优先排除。其余目标礼物的 `payTotalRaw == 0` 返回 `EXCLUDED / ZERO_AMOUNT`，即使缺少赠送者、商品或稳定消息 ID。缺失金额和负金额待核。通过校验的普通礼物和 AI 礼物都只取 `BigDecimal.valueOf(payTotalRaw, 2)` 一次，`payTypeRaw` 缺失或出现新值不改变结果。
+
+`HuyaGiftPaymentMetrics.byPayType()` 返回固定键 0、2、7、8、10、11 的不可变 `Map<Long, Counts>`。`missingPayType()`、`unknownPayType()` 也返回 Counts。每组提供 `positive()`、`zero()`、`missing()`、`negative()`、`total()`，单位均为广播条数。`lastUnknownPayType()` 返回最近出现的新码，未出现时为 null。`unexpectedCombinations()` 统计类型 0 出现正金额、类型 2/7/10/11 出现零金额的次数。类型 8 允许两种情况。所有监控计数均在业务去重和估值前产生。
+
+0.1.4 新增 `AI_GIFT_AMOUNT`、`INVALID_AI_EVIDENCE`、`SUPER_FAN_STANDARD` 和下方权益核算原因。AI 礼物仍只产生一条 Gift。普通超粉和 Plus 主通知每条分别按 6.00 元和 30.00 元估值。10079、6245 保持 `UNPRICED / SUPER_FAN`。从 0.1.3 升级时，使用穷举 switch 的调用方需处理新增原因。
+
+### HuyaMembershipEvidence
+
+`HuyaValuation.evaluateMembership(event, targetUid, evidence)` 返回同一条收据的完整替换值，类型仍为 `HuyaValuation`。仅用于 SuperFan 与 Guardian。普通礼物继续用 `evaluate` 或连击跟踪器。两种估值均无外部 I/O、无去重历史。
+
+| 传入对象或条件 | 结果 |
+| --- | --- |
+| `HuyaMembershipEvidence.forNotice(event, terms)` | 在匹配时保存观察房间、`businessKey()`、单项载荷 SHA-256 及条款。可通过同名 record 构造器从持久化字段还原。 |
+| 证据为 null、条款为 null、空奖项或缺少多奖佐证 | 原先可计价的主通知返回 `PENDING / MEMBERSHIP_UNCONFIRMED`。 |
+| 房间、键或摘要不符 | `PENDING / RECEIPT_CONFLICT`。原本的其他主播、入场、弱标识、未知产品或辅助通知分类仍优先。 |
+| `FanTerm(long paidMonths, long bonusMonths)` | 付费月数乘标准月价，原因 `SUPER_FAN_PAID_MONTHS`。纯赠送返回 `EXCLUDED / SUPER_FAN_BONUS`。 |
+| `GuardianRate.STANDARD` | 按原产品标准及天数返回 `GUARDIAN_STANDARD`。 |
+| `GuardianRate.INTRODUCTORY`、`GuardianRate.AUTO_RENEWAL` | 分别限 30 天初爱开通和续费，返回 188.00 元或 268.00 元，原因 `GUARDIAN_INTRODUCTORY` 或 `GUARDIAN_AUTO_RENEWAL`。 |
+| `PlusAwards(List<PlusAward> rows, Long confirmedMonths)` | 已唯一匹配的单份可传 null。多份须独立确认批次总月数且与计算一致。成功返回 `PLUS_AWARD_MONTHS`，按 30 元乘权益月数估值。 |
+| `PlusAward(String awardKey, String presenterUid, String userUid, int awardId, int quantity, int copies)` | 奖池 179。奖项 17901、17903、17906、17912 依次为 1、3、6、12 月。每个键取同屏最大重数 `copies`，乘行内份数 `quantity` 和月档。 |
+| 产品不匹配、月份无效、奖项冲突、同批用户不同、佐证不符 | `PENDING / INVALID_MEMBERSHIP_EVIDENCE`。奖项数量运算溢出为 `PENDING / QUANTITY_OVERFLOW`。 |
+
+表中类型均在 `HuyaMembershipEvidence` 下。只在 `ELIGIBLE` 时读取金额。奖项估值没有证明用户支付了对应金额。见[权益核算示例](sdk-business.md#5-超粉与守护权益核算)。
+
+### HuyaGiftComboTracker
+
+| 接口 | 约定 |
+| --- | --- |
+| `new HuyaGiftComboTracker(int capacity)` | 容量为保留的不同收据数上限，必须为正。按租户隔离实例。没有后台线程，不持有 Gift 或原帧。 |
+| `accept(gift, targetUid)`、`accept(gift, targetUid, inputGiftIds)` | 输入单个 `HuyaEvent.Gift`，返回不可变 `Result`。同一实例串行更新。两参数版本不额外排除业务指定 ID。 |
+| `Result.quantityDelta()`、`valuation()` | 分别为可累加的件数增量和本次单条收据估值。仅 `ELIGIBLE` 有单条金额。 |
+| `Result.valueDeltaYuan()` | 合并口径的金额增量，包含本次单条金额与缺口调整，单位为元。可能为负，重复或被拒绝时为 0。按返回结果直接累加，即使件数增量为 0 或本次广播免费也要处理。 |
+| `Result.combo()`、`backfill()` | 非连击和被拒绝的广播无快照。先前缺失的低位组首次到达时 `backfill()` 为 true。 |
+| `Snapshot.key()` | `Key(roomId, presenterUid, senderUid, giftId, comboSequenceId)`。会话或连接变化不会单独重置同一实例的状态。 |
+| `Snapshot.countByGroup()`、`minGroup()`、`maxGroup()`、`observedGroups()` | 每组件数、已见最小及最大组号、实收的不同组号数。 |
+| `totalQuantity()`、`observedQuantity()`、`leadingMissingQuantity()`、`internalMissingQuantity()` | 依次为推算累计件数、已见件数、首部和内部缺件。后三者之和等于第一项。 |
+| `Snapshot.observedValueYuan()` | 已收且通过验价的不同组的单条金额合计。 |
+| `Snapshot.leadingGapValueYuan()`、`internalGapValueYuan()` | 分别为首部和内部的合并推算金额。缺位按组号顺序中下一条已收广播的支付性质及验价结果独立核算。 |
+| `Snapshot.estimatedGapValueYuan()` | 首部及内部推算金额之和。无正额推算时为 null。 |
+| `Snapshot.unpricedGapQuantity()` | 已有正额广播但该段缺少足够证据推算的缺口件数。不含已知免费或玩法排除的件数。 |
+| `Snapshot.totalValueYuan()` | 已收金额加首部、内部推算金额。按连击键覆盖旧快照，不能逐行累加。 |
+| `size()`、`discardBefore(Instant before)` | 查询保留收据数；按已提交边界清除更早的独立收据及整条已结束的连击，返回释放收据数。边界不得回退。 |
+
+跟踪器另外使用以下 `HuyaValuation.Reason`。被拒绝时数量增量为 0，金额为 null，最大组号不变。
+
+| 状态 | 原因 |
+| --- | --- |
+| EXCLUDED | `DUPLICATE`，同一业务键或同一连击组号的载荷已见。 |
+| PENDING | `RECEIPT_CONFLICT`，同键或同组异载荷。`INVALID_COMBO`，数量、组号或组内件数异常。`GROUP_SIZE_CHANGED`，同一连击每组件数变化，后续该键也隔离待核。`QUANTITY_OVERFLOW`，累计数量超出 long。 |
+| PENDING | `TRACKER_FULL`，容量不足，保留原文等待释放空间后重试。`BEFORE_WATERMARK`，早于已清理边界。 |
+
+单条估值原有的归属、身份、目录和金额检查仍生效。无稳定业务键的消息不能安全去重。使用示例、原始字段和估值约束见[单路连击还原](sdk-business.md#单路连击还原)。
 
 ## 5. 录制与检查点
 

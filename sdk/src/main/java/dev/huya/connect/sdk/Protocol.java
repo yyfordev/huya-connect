@@ -111,25 +111,23 @@ public final class Protocol {
         if (error != null) { result.add(new HuyaEvent.DecodeError(raw, error, index, uri, Stage.PAYLOAD)); return; }
         if (uri > Integer.MAX_VALUE) return;
         try {
-            if (uri == 6501 || uri == 1020001) {
-                long seen = 0;
-                for (Field field : jce) {
-                    if (field.tag() > (uri == 6501 ? 42 : 17)) continue;
-                    long bit = 1L << field.tag();
-                    if ((seen & bit) != 0) throw new IllegalArgumentException("Ambiguous business field " + field.tag());
-                    seen |= bit;
-                }
-            }
             switch ((int) uri) {
                 case 1400 -> {
                     Field user = find(jce, 0);
                     List<Field> u = user != null && user.type() == 10 ? user.fields() : List.of();
                     result.add(new HuyaEvent.Danmu(message, id(u, 0), text(u, 2, null), text(jce, 3, null)));
                 }
-                case 6501 -> result.add(gift(message, catalog));
+                case 6501 -> {
+                    requireUniqueTags(jce, 42);
+                    result.add(gift(message, catalog));
+                }
                 case 6110 -> result.add(new HuyaEvent.Entry(message));
-                case 1020001 -> result.add(new HuyaEvent.Guardian(message));
+                case 1020001 -> {
+                    requireUniqueTags(jce, 17);
+                    result.add(new HuyaEvent.Guardian(message));
+                }
                 case 2001231, 10079, 6245 -> {
+                    if (uri == 2001231) requireUniqueTags(jce, 6);
                     var fan = SuperFanNotices.project(message);
                     if (fan != null) result.add(fan);
                 }
@@ -139,6 +137,16 @@ public final class Protocol {
             }
         } catch (RuntimeException e) {
             result.add(new HuyaEvent.DecodeError(raw, "Business projection: " + e.getMessage(), index, uri, Stage.BUSINESS));
+        }
+    }
+    // Known business tags currently fit in a single 64-bit mask. Preserve unknown tags.
+    static void requireUniqueTags(List<Field> fields, int lastTag) {
+        long seen = 0;
+        for (Field field : fields) {
+            if (field.tag() > lastTag) continue;
+            long bit = 1L << field.tag();
+            if ((seen & bit) != 0) throw new IllegalArgumentException("Ambiguous business field " + field.tag());
+            seen |= bit;
         }
     }
     private static HuyaEvent.Gift gift(HuyaEvent.Message message, HuyaCatalogMatch.View catalog) {
